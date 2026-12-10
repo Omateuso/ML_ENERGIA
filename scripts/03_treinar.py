@@ -1,4 +1,4 @@
-"""Treina, por subsistema, o modelo climatico e o modelo delta (D+1)."""
+"""Treina, por subsistema, o modelo climatico (sem nenhuma carga como entrada)."""
 import argparse
 
 import joblib
@@ -10,7 +10,7 @@ from energia.config import (ANO_TREINO, MODELOS, NOMES_REGIOES, PROCESSADO,
 from energia.features import ALVO, features_do_modo
 from energia.modelo import construir
 
-MODOS = ["climatico", "delta_d1"]
+MODOS = ["climatico"]
 
 
 def main(ano_treino: int, modos: list[str]) -> None:
@@ -25,9 +25,7 @@ def main(ano_treino: int, modos: list[str]) -> None:
         feats = features_do_modo(modo, df)
         for sigla, nome in NOMES_REGIOES.items():
             sub = treino[treino["id_subsistema"] == sigla].copy()
-            obrigatorias = [ALVO] + (["carga_ontem", "carga_lag7", "media_7d"]
-                                     if modo != "climatico" else [])
-            sub = sub.dropna(subset=obrigatorias)
+            sub = sub.dropna(subset=[ALVO])
             if sub.empty:
                 print(f"  {nome}: sem dados, pulando")
                 continue

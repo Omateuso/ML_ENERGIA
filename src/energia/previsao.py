@@ -13,15 +13,19 @@ import joblib
 import numpy as np
 import pandas as pd
 
+from .clima import clima_diario_por_subsistema
+from .coleta import baixar_inmet
 from .config import (MODELOS, NOMES_REGIOES, PROCESSADO,
                      TEMP_BASE_AQUECIMENTO, TEMP_BASE_REFRIGERACAO)
-from .features import ALVO
-from .industrial import nivel_industrial_diario
+from .features import ALVO, agregar_sin, pesos_do_sin
 
 # O que a interface pede ao usuario. O resto tem valor padrao.
 CAMPOS_CLIMA = ["temp_mean", "temp_max", "temp_min", "umid_mean", "umid_min",
                 "rad_sum", "vento_mean", "precip_sum"]
 CAMPOS_PEDIDOS = ["temp_mean", "temp_max", "temp_min", "umid_mean"]
+# Calculados estacao a estacao no INMET. Quando vierem prontos (clima medido),
+# prevalecem sobre a aproximacao feita a partir da media regional.
+CAMPOS_DERIVADOS = ["graus_refrig", "graus_aquec", "horas_acima_26"]
 
 ROTULOS = {
     "temp_mean": "Temperatura média (°C)",
@@ -76,19 +80,7 @@ def _horas_acima(limiar: float, t_med: float, t_max: float, t_min: float) -> flo
     return float(24.0 * (np.pi - 2 * np.arcsin(x)) / (2 * np.pi))
 
 
-def _industrial(datas: pd.Series, defasagem_meses: int = 2) -> pd.DataFrame:
-    """Patamar industrial nas datas pedidas.
-
-    A serie e montada sobre uma janela alargada para tras porque a variacao
-    anual precisa de 365 dias de historico para existir.
-    """
-    datas = pd.to_datetime(pd.Series(datas))
-    janela = pd.Series(pd.date_range(datas.min() - pd.Timedelta(days=400),
-                                     datas.max(), freq="D"))
-    return nivel_industrial_diario(janela, defasagem_meses)
-
-
-def montar_features(entradas: pd.DataFrame, defasagem_meses: int = 2) -> pd.DataFrame:
+def montar_features(entradas: pd.DataFrame) -> pd.DataFrame:
     """Constroi o quadro completo de features a partir de entradas minimas.
 
     `entradas` precisa de `id_subsistema` e `din_instante`; qualquer coluna de
@@ -126,39 +118,43 @@ def montar_features(entradas: pd.DataFrame, defasagem_meses: int = 2) -> pd.Data
     df["dia_ano_sen"] = np.sin(ang)
     df["dia_ano_cos"] = np.cos(ang)
 
-    df["graus_refrig"] = (df["temp_mean"] - TEMP_BASE_REFRIGERACAO).clip(lower=0)
-    df["graus_aquec"] = (TEMP_BASE_AQUECIMENTO - df["temp_mean"]).clip(lower=0)
+    aproximado = {
+        "graus_refrig": (df["temp_mean"] - TEMP_BASE_REFRIGERACAO).clip(lower=0),
+        "graus_aquec": (TEMP_BASE_AQUECIMENTO - df["temp_mean"]).clip(lower=0),
+        "horas_acima_26": pd.Series([
+            _horas_acima(26.0, m, mx, mn)
+            for m, mx, mn in zip(df["temp_mean"], df["temp_max"], df["temp_min"])],
+            index=df.index),
+    }
+    for col, valor in aproximado.items():
+        informado = pd.to_numeric(df[col], errors="coerce") if col in df.columns else np.nan
+        df[col] = valor if np.isscalar(informado) else informado.fillna(valor)
     df["amplitude_termica"] = df["temp_max"] - df["temp_min"]
-    df["horas_acima_26"] = [
-        _horas_acima(26.0, m, mx, mn)
-        for m, mx, mn in zip(df["temp_mean"], df["temp_max"], df["temp_min"])]
 
-    # Sem serie temporal continua no modo interativo, o melhor palpite para a
-    # inercia termica e o proprio dia.
-    df["graus_refrig_med3"] = df.get("graus_refrig_med3", pd.Series(np.nan, index=df.index))
-    df["graus_refrig_med3"] = df["graus_refrig_med3"].fillna(df["graus_refrig"])
-    df["temp_mean_ontem"] = df.get("temp_mean_ontem", pd.Series(np.nan, index=df.index))
-    df["temp_mean_ontem"] = df["temp_mean_ontem"].fillna(df["temp_mean"])
-
-    ind = _industrial(df["din_instante"], defasagem_meses)
-    df = df.merge(ind, on=["din_instante", "id_subsistema"], how="left")
-    for c in ("industrial_mwmed", "industrial_var_anual"):
-        if df[c].isna().any():                # data fora do alcance da EPE
-            ultimo = ind.groupby("id_subsistema")[c].last()
-            df[c] = df[c].fillna(df["id_subsistema"].map(ultimo))
+    # Inercia termica igual ao treino quando ha serie diaria continua; num dia
+    # isolado (simulador), o melhor palpite e o proprio dia.
+    # shortcut: a media de 3 dias e por linha, nao por calendario; com datas
+    # esparsas mistura dias distantes -- trocar por rolling("3D") se isso importar.
+    ordem = df.sort_values(["id_subsistema", "din_instante"])
+    g = ordem.groupby("id_subsistema")
+    consecutivo = g["din_instante"].diff() == pd.Timedelta(days=1)
+    ontem = g["temp_mean"].shift(1).where(consecutivo)
+    med3 = g["graus_refrig"].transform(lambda x: x.rolling(3, min_periods=1).mean())
+    df["temp_mean_ontem"] = ontem.reindex(df.index).fillna(df["temp_mean"])
+    df["graus_refrig_med3"] = med3.reindex(df.index)
     return df
 
 
-def prever(entradas: pd.DataFrame, defasagem_meses: int = 2) -> pd.DataFrame:
+def prever(entradas: pd.DataFrame) -> pd.DataFrame:
     """Previsao de carga (MWmed) com a decomposicao nivel + resposta climatica."""
-    df = montar_features(entradas, defasagem_meses)
+    df = montar_features(entradas)
     saidas = []
     for sub, g in df.groupby("id_subsistema", sort=False):
         pac = carregar_modelo(sub, "climatico")
         modelo = pac["modelo"]
         nivel, clima = modelo.decompor(g)
         r = g.copy()
-        r["nivel_industrial"] = nivel
+        r["nivel_base"] = nivel
         r["resposta_climatica"] = clima
         r["previsao_mwmed"] = nivel + clima
         saidas.append(r)
@@ -167,14 +163,20 @@ def prever(entradas: pd.DataFrame, defasagem_meses: int = 2) -> pd.DataFrame:
     return out
 
 
-@functools.lru_cache(maxsize=1)
-def climatologia() -> pd.DataFrame:
+@functools.lru_cache(maxsize=8)
+def climatologia(antes_de: int | None = None) -> pd.DataFrame:
     """Clima tipico de cada dia do ano, por subsistema (mediana historica).
+
+    Com `antes_de`, usa so os anos anteriores a ele: a "normal" de um ano nao
+    pode conter o clima observado desse mesmo ano. Sem anos anteriores no
+    historico, cai para o historico inteiro.
 
     Suavizada com janela de 15 dias centrada: com apenas dois anos de historico,
     a mediana de um unico dia do ano e ruidosa demais para servir de normal.
     """
     h = historico()
+    if antes_de is not None and (h["din_instante"].dt.year < antes_de).any():
+        h = h[h["din_instante"].dt.year < antes_de]
     cols = [c for c in CAMPOS_CLIMA if c in h.columns]
     base = (h.assign(dia_ano=h["din_instante"].dt.dayofyear)
               .groupby(["id_subsistema", "dia_ano"])[cols].median().reset_index())
@@ -208,7 +210,7 @@ def completar_periodo(entradas: pd.DataFrame, ate=None,
         raise ValueError("A data final é anterior à inicial.")
 
     grade = pd.date_range(inicio, fim, freq="D")
-    normal = climatologia()
+    normal = climatologia(int(inicio.year))
     cols = [c for c in CAMPOS_CLIMA if c in normal.columns]
 
     saidas = []
@@ -230,12 +232,31 @@ def completar_periodo(entradas: pd.DataFrame, ate=None,
         for col in cols:
             if col in informado.columns:
                 base[col] = informado[col].reindex(base.index).combine_first(base[col])
+        for col in CAMPOS_DERIVADOS:
+            if col in informado.columns:
+                base[col] = informado[col].reindex(base.index)
         base["origem"] = np.where(base.index.isin(informado.index),
                                   "arquivo", "climatologia")
         saidas.append(base.reset_index().drop(columns="dia_ano"))
 
     return pd.concat(saidas, ignore_index=True).sort_values(
         ["id_subsistema", "din_instante"], ignore_index=True)
+
+
+def clima_do_inmet(ano: int, atualizar: bool = False) -> pd.DataFrame:
+    """Clima diario medido pelo INMET num ano, por subsistema e para o SIN.
+
+    Baixa o zip anual se ainda nao estiver em disco (`atualizar` rebaixa, util
+    para o ano corrente, que o INMET republica todo mes). Nao le nenhuma carga
+    do ano: o clima do SIN e ponderado pela participacao de cada subsistema no
+    ano mais antigo do historico.
+    """
+    pasta = baixar_inmet([ano], forcar=atualizar)[0]
+    clima = (clima_diario_por_subsistema(pasta, usar_cache=not atualizar)
+             .rename(columns={"data": "din_instante"}))
+    h = historico()
+    pesos = pesos_do_sin(h, int(h["din_instante"].dt.year.min()))
+    return pd.concat([clima, agregar_sin(clima, pesos)], ignore_index=True)
 
 
 HORAS_DO_DIA = 24
@@ -290,7 +311,7 @@ def resumo_periodo(previsoes: pd.DataFrame) -> pd.DataFrame:
     r["de"] = previsoes.groupby(chave)["din_instante"].min().reindex(idx).to_numpy()
     r["ate"] = previsoes.groupby(chave)["din_instante"].max().reindex(idx).to_numpy()
 
-    for col, rotulo in (("nivel_industrial", "nivel_medio"),
+    for col, rotulo in (("nivel_base", "nivel_medio"),
                         ("resposta_climatica", "resposta_climatica_media")):
         if col in previsoes.columns:
             r[rotulo] = (previsoes.groupby(chave)[col].mean()

@@ -113,7 +113,7 @@ def test_decomposicao_soma_a_previsao():
     entrada = pd.DataFrame({"id_subsistema": ["SE", "N", "S", "NE"],
                             "din_instante": ["2026-02-10"] * 4})
     r = pv.prever(entrada)
-    soma = r["nivel_industrial"] + r["resposta_climatica"]
+    soma = r["nivel_base"] + r["resposta_climatica"]
     assert np.allclose(soma, r["previsao_mwmed"])
 
 
@@ -159,3 +159,21 @@ def test_contexto_historico_e_coerente():
     ctx = pv.contexto_historico("SE", "2026-02-10")
     assert ctx["carga_min"] <= ctx["carga_media"] <= ctx["carga_max"]
     assert ctx["n_dias"] > 0
+
+
+@precisa_artefatos
+def test_graus_dia_informados_prevalecem_sobre_a_aproximacao():
+    """Clima do INMET traz graus-dia por estacao; recalcular da media os apagaria."""
+    entrada = pd.DataFrame({"id_subsistema": ["SE"], "din_instante": ["2026-02-10"],
+                            "temp_mean": [23.0], "graus_refrig": [4.2]})
+    f = pv.montar_features(entrada)
+    assert f["graus_refrig"].iloc[0] == pytest.approx(4.2)
+
+
+@precisa_artefatos
+def test_serie_continua_usa_a_temperatura_do_dia_anterior():
+    entrada = pd.DataFrame({"id_subsistema": "SE",
+                            "din_instante": pd.date_range("2026-02-10", periods=3),
+                            "temp_mean": [20.0, 25.0, 30.0]})
+    f = pv.montar_features(entrada)
+    assert f["temp_mean_ontem"].tolist() == [20.0, 20.0, 25.0]

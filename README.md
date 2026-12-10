@@ -6,7 +6,7 @@
 
 Prevê a carga diária de energia (MWmed) dos quatro subsistemas do Sistema
 Interligado Nacional — Norte, Nordeste, Sul e Sudeste/Centro-Oeste — mais o
-agregado nacional, usando clima, calendário e patamar industrial.
+agregado nacional, usando apenas clima e calendário.
 
 O projeto é organizado em torno de uma pergunta: **a previsão está mesmo
 apoiada no clima, ou está reciclando a carga observada que também serve de
@@ -28,59 +28,52 @@ Todas públicas e baixadas por `scripts/01_coletar.py`.
 
 | Fonte | Conteúdo | Granularidade |
 |---|---|---|
-| **ONS** — Carga de Energia | Carga por subsistema (alvo) | Diária |
+| **ONS** — Carga de Energia | Carga por subsistema (só como alvo) | Diária |
 | **INMET** — Dados históricos | Temperatura, umidade, radiação, vento, chuva | Horária, por estação |
-| **EPE** — Consumo por classe | Consumo industrial por subsistema | Mensal |
 
 ---
 
-## Os três modos de previsão
+## O modelo: só clima e calendário
 
-A distinção entre eles é o ponto central do projeto. Modos diferentes recebem
-informações diferentes, e por isso **não são comparáveis entre si**.
-
-### `climatico` — previsão a partir do clima
-Nenhuma feature autoregressiva. A carga do ano de teste nunca entra como
-insumo, então contaminação é impossível por construção. É o modo que responde
-"quanto esta região gasta com este clima".
-
-Como o XGBoost não extrapola além do intervalo do alvo visto no treino, a carga
-é decomposta:
+As entradas do modelo são **apenas calendário e clima**. Nenhuma carga
+observada entra como insumo — nem a de ontem, nem a do ano anterior, nem o
+consumo industrial (que é um componente da própria carga). A carga aparece só
+como alvo no treino. É o modelo que responde "quanto esta região gasta com
+este clima".
 
 ```
-carga = nível(industrial)  +  resposta_climática
-        └─ regressão linear   └─ XGBoost sobre o resíduo
-           (extrapola)           (estacionário)
+carga = nível_base        +  resposta_climática
+        └─ média do treino   └─ XGBoost sobre clima e calendário
 ```
 
-### `delta_d1` — previsão operacional de um dia à frente
-Prevê a variação diária usando a carga observada de ontem. Legítimo para D+1
-(ao prever amanhã você conhece hoje), mas **não é "prever o ano"**.
+**Consequência honesta:** sem nenhuma carga como entrada, o modelo não enxerga
+o crescimento de carga entre o ano de treino e o de previsão. Esse viés aparece
+nas métricas (coluna `viés`), em vez de ser escondido.
 
-### `delta_recursivo` — horizonte longo
-O mesmo modelo delta realimentando as próprias previsões. Não lê carga
-observada após a semente inicial.
+### O que foi removido, e por quê
+
+Versões anteriores tinham três vazamentos de carga que inflavam os resultados:
+
+| Removido | Por que era injusto |
+|---|---|
+| Modos `delta_d1` e `delta_recursivo` | Usavam `carga_ontem`, `carga_lag7` e `media_7d`. O recursivo ainda era semeado com os 7 primeiros dias **observados** do ano de teste e comparado com baselines "sem carga observada". |
+| Série industrial da EPE (`industrial_mwmed`, `industrial_var_anual`) | Consumo industrial é parte da carga. Entrava com dados reais do próprio ano de teste (defasados 2 meses, mas a interpolação entre meses antecipava ~1 mês), e `industrial_var_anual` comparava com o ano anterior. No Norte, era isso que sustentava o resultado. |
+| Climatologia contendo o ano projetado | A projeção de "ano normal" de 2025 usava medianas de clima que incluíam 2025. Agora a climatologia de um ano usa só anos anteriores a ele. |
 
 ---
 
 ## Como as garantias são impostas
 
-**Separação de features por grupo.** `CALENDARIO`, `CLIMA`, `INDUSTRIAL` e
-`AUTOREGRESSIVO` em [features.py](src/energia/features.py). Só o último toca a
-carga observada, e o modo climático o exclui por completo. Há teste para isso.
+**Grupos de features.** `CALENDARIO` e `CLIMA` em
+[features.py](src/energia/features.py) são as únicas entradas do modelo.
 
-**Defasagem da série industrial.** Consumo industrial é um *componente* da carga
-total. Usar o valor do próprio mês entregaria parte da resposta, então a série
-é defasada em 2 meses — o atraso real de publicação da EPE. Configurável via
-`--defasagem-industrial`.
+**Testes de invariância.** Em
+[test_sem_contaminacao.py](tests/test_sem_contaminacao.py): as features não
+mudam quando a carga muda, e a previsão do ano de teste não muda quando se
+zera a carga observada dele.
 
-**Médias móveis com `shift(1)`.** `media_7d` cobre t-7..t-1, nunca o dia atual.
-
-**Baselines por classe de informação.** Um modelo que não lê a carga do ano de
-teste não é cobrado contra um baseline que lê:
-
-- *sem carga observada*: média do treino, climatologia
-- *com carga observada*: persistência, semana anterior
+**Baselines sem carga do teste.** Média do treino e climatologia de carga do
+treino; o ganho é medido contra o melhor deles.
 
 **Teste de contaminação.** Embaralha grupos inteiros de features e mede o
 estrago. Se embaralhar o clima quase não muda o erro, a previsão não está
@@ -90,51 +83,40 @@ apoiada em clima.
 
 ## Resultados (treino em 2024, teste em 2025)
 
-MAE em MWmed. Ganho medido contra o melhor baseline da mesma classe.
+MAE em MWmed. Ganho medido contra o melhor baseline (média do treino ou
+climatologia). Viés = média prevista / média observada − 1.
 
-| Região | `climatico` | ganho | `delta_d1` | ganho | `delta_recursivo` | ganho |
-|---|---|---|---|---|---|---|
-| Norte | 251,9 | +55,6% | 150,6 | +27,5% | 528,1 | +6,9% |
-| Nordeste | 431,0 | +39,8% | 225,1 | +47,2% | 466,7 | +34,8% |
-| Sul | 711,8 | +52,1% | 389,0 | +55,7% | 597,8 | +59,8% |
-| Sudeste/C-Oeste | 1.724,0 | +49,1% | 817,8 | +61,4% | 1.828,5 | +46,0% |
-| **SIN (nacional)** | 3.112,0 | +41,2% | 1.285,6 | +53,1% | 3.405,4 | +35,7% |
+| Região | MAE | MAPE | R² | viés | ganho |
+|---|---|---|---|---|---|
+| Norte | 641,9 | 7,6% | −0,5 | −7,7% | **−13,1%** |
+| Nordeste | 436,1 | 3,2% | 0,6 | −2,3% | +39,1% |
+| Sul | 673,1 | 4,8% | 0,8 | −2,6% | +54,7% |
+| Sudeste/C-Oeste | 1.463,2 | 3,2% | 0,8 | −1,8% | +56,8% |
+| SIN (modelo dedicado) | 2.631,2 | 3,2% | 0,7 | −2,7% | +50,3% |
+| **SIN (soma dos 4)** | **2.578,0** | **3,1%** | 0,8 | −2,6% | +51,3% |
 
-### Somar os subsistemas bate o modelo dedicado do SIN
-
-O SIN tem modelo próprio, mas vale comparar com simplesmente somar as quatro
-previsões regionais:
-
-| Estratégia para o SIN | MAE | Acurácia |
-|---|---|---|
-| Modelo dedicado (`climatico`) | 3.112,0 | 96,22% |
-| **Soma dos 4 subsistemas** | **2.486,1** | **96,98%** |
-| Modelo dedicado (`delta_recursivo`) | 3.405,4 | 95,72% |
-| **Soma dos 4 (`delta_recursivo`)** | **2.849,5** | 96,45% |
-
-Somar é **20% mais preciso**. Os erros regionais são parcialmente independentes
-e se cancelam no agregado. Os dois caminhos ficam disponíveis; a interface usa
-o modelo dedicado e sinaliza essa diferença.
+Comparado à versão anterior (que usava a série industrial), tirar a carga das
+entradas **melhorou** Nordeste, Sul, Sudeste e SIN — a regressão linear sobre o
+consumo industrial extrapolava mal. O **Norte** piorou (MAE 252 → 642) e fica
+abaixo dos baselines: sua carga é dominada por eletrointensivos que não
+respondem ao clima, e o crescimento de ~8% em 2025 só era "previsto" porque o
+consumo industrial observado de 2025 entrava como insumo. Esse é o resultado
+justo.
 
 ### Teste de contaminação — piora do MAE ao embaralhar cada grupo
 
-Modo `climatico`:
+| Região | clima | calendário |
+|---|---|---|
+| Norte | +0,3% | +5,5% |
+| Nordeste | +54,9% | +61,1% |
+| Sul | +87,0% | +124,3% |
+| Sudeste/C-Oeste | +113,5% | +98,0% |
+| SIN | +75,9% | +104,4% |
 
-| Região | clima | industrial | calendário | autoregressivo |
-|---|---|---|---|---|
-| Norte | +49,6% | **+46,8%** | +38,0% | +0,0% |
-| Nordeste | +61,0% | +0,3% | +68,0% | +0,0% |
-| Sul | +70,8% | +17,9% | +118,9% | +0,0% |
-| Sudeste/C-Oeste | +89,2% | +0,6% | +78,1% | +0,0% |
+Fora do Norte, a previsão depende de fato do clima. No Norte, quase nada no
+clima ou no calendário explica a carga — falta uma variável exógena (atividade
+industrial *prevista*, não observada) para modelá-lo de forma justa.
 
-O `+0,0%` em autoregressivo é a prova mecânica de que o modo climático não usa
-carga observada. A piora alta no clima mostra que a previsão depende dele de
-verdade.
-
-O **Norte** é o único caso em que a feature industrial pesa tanto quanto o
-clima (+46,8%). Faz sentido: o consumo industrial responde por ~40% da carga da
-região, contra ~21% no Nordeste. Sem essa variável o Norte não fechava — o
-modelo anterior chegava a R² **negativo** em horizonte longo.
 
 ---
 
@@ -147,7 +129,7 @@ streamlit run app/app.py
 Abre em `http://localhost:8501`. Cinco abas:
 
 **Simulador** — escolha subsistema, data e clima nos controles laterais. Retorna
-a carga prevista decomposta em *nível de base* (patamar industrial) e *resposta
+a carga prevista decomposta em *nível de base* (média do treino) e *resposta
 climática* (quanto o clima e o calendário somam ou tiram), com um histograma
 mostrando onde a previsão cai frente aos dias históricos da mesma época.
 
@@ -169,22 +151,49 @@ Backtest de 2025, projetando com o clima real e comparando com o observado:
 
 | Região | Projetado (MWmed) | Observado | Erro |
 |---|---|---|---|
-| Norte | 8.441 | 8.312 | +1,6% |
-| Nordeste | 12.945 | 13.267 | −2,4% |
-| Sul | 13.184 | 13.804 | −4,5% |
-| Sudeste/C-Oeste | 43.726 | 44.226 | −1,1% |
-| SIN (modelo dedicado) | 75.980 | 79.609 | −4,6% |
-| **SIN (soma dos 4)** | **78.296** | 79.609 | **−1,6%** |
+| Norte | 7.671 | 8.312 | −7,7% |
+| Nordeste | 12.963 | 13.267 | −2,3% |
+| Sul | 13.448 | 13.804 | −2,6% |
+| Sudeste/C-Oeste | 43.440 | 44.226 | −1,8% |
+| SIN (modelo dedicado) | 77.448 | 79.609 | −2,7% |
+| SIN (soma dos 4) | 77.522 | 79.609 | −2,6% |
 
 **Como ler esse número.** A média anual é dominada pelo *patamar* de carga, não
-pelo clima: projetar 2025 com o clima observado deu praticamente o mesmo que
-projetar com a climatologia (−4,6% contra −3,8% no SIN), porque as anomalias de
+pelo clima: projetar 2025 com o clima observado ou com a climatologia de 2024
+deu resultados próximos (−2,7% e −1,8% no SIN), porque as anomalias de
 temperatura se compensam ao longo de 365 dias. O clima é o que explica a
-variação **diária** — embaralhá-lo piora o erro diário em 55–89%. Para o total
-do ano, quem manda é o nível industrial e o crescimento da carga.
+variação **diária** — embaralhá-lo piora o erro diário em 55–114% (fora o
+Norte). Para o total do ano, quem manda é o crescimento da carga, que o modelo
+não vê por construção.
 
-O viés é sistematicamente negativo porque o modelo foi treinado só em 2024 e
-não viu o crescimento de 2025. Treinar com mais anos deve reduzi-lo.
+O viés é sistematicamente negativo porque nenhuma carga entra como insumo e o
+modelo foi treinado só em 2024: ele não tem como saber que 2025 cresceu.
+
+**Prever a partir de dados meteorológicos do INMET.** A projeção anual aceita,
+como fonte de clima, os dados medidos do INMET do ano — pela opção *"Dados
+meteorológicos do INMET"* na interface ou por linha de comando:
+
+```bash
+python scripts/06_projetar_ano.py --ano 2026 --clima-inmet              # baixa se preciso
+python scripts/06_projetar_ano.py --ano 2026 --clima-inmet --atualizar  # rebaixa (ano corrente)
+```
+
+Nenhuma carga do ano é lida. Os dias que o INMET ainda não publicou são
+completados pela climatologia dos anos anteriores.
+
+Teste fora da amostra em 2026 — modelo treinado em 2024, clima do INMET de
+jan–nov/2026, comparado depois com a carga do ONS (334 dias):
+
+| Região | Viés | Acurácia diária (100 − MAPE) |
+|---|---|---|
+| Sudeste/C-Oeste | −1,8% | 96,6% |
+| Sul | −5,4% | 93,8% |
+| Nordeste | −6,1% | 93,9% |
+| Norte | −12,1% | 88,0% |
+| SIN | −4,3% | 95,5% |
+
+O viés cresce porque são dois anos de crescimento de carga que o modelo não
+vê; retreinar com o ano mais recente o reduz sem usar carga como entrada.
 
 **Previsão em lote** — envie um **CSV ou Excel** (`.xlsx`, `.xlsm`, `.xls`,
 `.tsv`) e receba **exatamente os mesmos indicadores da projeção anual**: carga
@@ -193,17 +202,6 @@ média entre nível de base e resposta climática, série diária, perfil mensal
 confronto com o observado quando o período já aconteceu. As duas abas usam o
 mesmo bloco de resultado, então não divergem. Há arquivos de exemplo nos dois
 formatos na própria aba.
-
-Exemplo real — planilha com **um único dia** informado para as 5 regiões,
-completada até 31/12/2025:
-
-| Região | Dias | MWmed médio | Energia | Do arquivo | Estimados | Erro vs. observado |
-|---|---|---|---|---|---|---|
-| SIN | 356 | 76.598 | 654,5 TWh | 1 | 355 | −3,8% |
-| Sudeste/C-O | 356 | 44.297 | 378,5 TWh | 1 | 355 | +0,1% |
-| Sul | 356 | 13.058 | 111,6 TWh | 1 | 355 | −5,4% |
-| Nordeste | 356 | 13.034 | 111,4 TWh | 1 | 355 | −1,6% |
-| Norte | 356 | 8.512 | 72,7 TWh | 1 | 355 | +2,2% |
 
 A leitura é tolerante ao que uma planilha real traz:
 
@@ -237,17 +235,7 @@ contaminação e as séries de 2025.
 A interface usa **apenas o modo `climatico`**: nenhum campo pede carga
 observada, então não há como contaminar uma previsão feita por ela.
 
-Sensibilidade climática medida na interface, varrendo a faixa de temperatura de
-cada região:
-
-| Região | Variação de carga | |
-|---|---|---|
-| Norte | 8.082 → 8.401 MWmed | +3,9% |
-| Nordeste | 11.271 → 12.484 MWmed | +10,8% |
-| Sudeste/C-Oeste | 36.819 → 44.408 MWmed | +20,6% |
-| Sul | 10.983 → 13.970 MWmed | +27,2% |
-
-O Norte quase não responde — coerente com a carga industrial dominante.
+O Norte quase não responde ao clima — coerente com a carga industrial dominante.
 
 ---
 
@@ -256,24 +244,23 @@ O Norte quase não responde — coerente com a carga industrial dominante.
 ```
 .
 ├── data/
-│   ├── raw/{ons,inmet,epe}/     baixado, imutável
+│   ├── raw/{ons,inmet}/         baixado, imutável
 │   ├── interim/                 cache do clima agregado
 │   └── processed/               dataset_modelo.parquet
 ├── src/energia/
 │   ├── config.py                caminhos, constantes, mapeamento de regiões
-│   ├── coleta.py                download das três fontes
+│   ├── coleta.py                download das fontes (ONS, INMET)
 │   ├── clima.py                 INMET horário → diário por subsistema
-│   ├── industrial.py            EPE mensal → nível diário defasado
 │   ├── features.py              montagem do dataset, grupos de features
-│   ├── modelo.py                ModeloClimatico e ModeloDelta
+│   ├── modelo.py                ModeloClimatico
 │   ├── avaliacao.py             métricas, baselines, teste de contaminação
 │   └── previsao.py              API de previsão usada pela interface
 ├── app/app.py                   interface Streamlit
 ├── docs/                        imagens do README
 ├── .github/workflows/           CI (pytest em 3.12, 3.13 e 3.14)
 ├── scripts/                     01_coletar → 06_projetar_ano
-├── tests/                       96 testes
-├── modelos/                     .joblib por modo e região
+├── tests/                       92 testes
+├── modelos/                     .joblib por região
 └── output/                      métricas, previsões, gráficos
 ```
 
@@ -287,7 +274,7 @@ para versões anteriores.
 **Nenhum dado vem no repositório.** Ele guarda só o código; os ~195 MB de
 dados brutos são baixados das fontes oficiais pelo `01_coletar.py`, que é a
 única forma sancionada de obtê-los. Isso mantém o clone leve e garante que
-todo mundo trabalhe sobre os arquivos originais do ONS, INMET e EPE, sem
+todo mundo trabalhe sobre os arquivos originais do ONS e do INMET, sem
 cópias intermediárias de procedência duvidosa.
 
 ```bash
@@ -302,21 +289,21 @@ python scripts/04_avaliar.py
 python scripts/05_visualizar.py
 python scripts/06_projetar_ano.py --ano 2026
 python scripts/06_projetar_ano.py --ano 2025 --com-clima-observado   # backtest
+python scripts/06_projetar_ano.py --ano 2026 --clima-inmet           # clima do INMET
 
 streamlit run app/app.py               # interface gráfica
-pytest                                 # 96 testes
+pytest                                 # 92 testes
 ```
 
 ### Coleta dos dados
 
-`01_coletar.py` baixa as três fontes e as deposita em `data/raw/`, que é
+`01_coletar.py` baixa as duas fontes e as deposita em `data/raw/`, que é
 tratado como camada imutável — nada além do script escreve ali.
 
 | Fonte | O que baixa | Tamanho | Destino |
 |---|---|---|---|
 | ONS | `CARGA_ENERGIA_<ano>.csv` — carga diária por subsistema | ~55 KB/ano | `data/raw/ons/` |
 | INMET | `<ano>.zip` — séries horárias de todas as estações | ~90 MB/ano | `data/raw/inmet/` |
-| EPE | `consumo_mensal_por_classe.xlsx` — consumo industrial | ~1,6 MB | `data/raw/epe/` |
 
 ```bash
 python scripts/01_coletar.py                       # anos padrão (2024 e 2025)
@@ -366,7 +353,7 @@ O que fica em disco depois da coleta:
 | Caminho | Tamanho | Precisa manter? |
 |---|---|---|
 | `data/raw/inmet/*.zip` | 186 MB | Sim — camada bruta; sem eles, reprocessar o clima exige novo download |
-| `data/raw/{ons,epe}/` | 1,7 MB | Sim |
+| `data/raw/ons/` | ~110 KB | Sim |
 | `data/interim/clima_*.parquet` | 304 KB | Cache; regenerável a partir dos zips |
 | `data/processed/` | 536 KB | Regenerável por `02_construir_dataset.py` |
 
