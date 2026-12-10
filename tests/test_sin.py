@@ -32,7 +32,6 @@ def quatro_subsistemas():
             "id_subsistema": sub,
             ALVO: cargas[sub],
             "temp_mean": temps[sub],
-            "industrial_mwmed": cargas[sub] * 0.3,
             "n_estacoes": 50.0,
         }))
     return pd.concat(linhas, ignore_index=True)
@@ -46,9 +45,8 @@ def test_carga_do_sin_e_a_soma_dos_subsistemas(quatro_subsistemas):
     assert (sin["id_subsistema"] == SIN).all()
 
 
-def test_industrial_e_estacoes_tambem_somam(quatro_subsistemas):
+def test_estacoes_tambem_somam(quatro_subsistemas):
     sin = agregar_sin(quatro_subsistemas, pesos_do_sin(quatro_subsistemas))
-    assert sin["industrial_mwmed"].iloc[0] == pytest.approx(75000 * 0.3)
     assert sin["n_estacoes"].iloc[0] == pytest.approx(200.0)
 
 

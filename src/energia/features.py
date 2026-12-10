@@ -1,9 +1,9 @@
-"""Montagem do dataset de modelagem: carga (ONS) + clima (INMET) + industrial (EPE).
+"""Montagem do dataset de modelagem: carga (ONS, so como alvo) + clima (INMET).
 
-As features sao declaradas em grupos porque cada modo de previsao usa um
-subconjunto diferente. O grupo AUTOREGRESSIVO e o unico que le a carga passada;
-o modo climatico o exclui por completo, o que torna impossivel contaminar a
-previsao com a carga do ano que serve de gabarito.
+Nenhuma feature e derivada de carga observada -- nem da carga de ontem, nem
+da do ano anterior, nem do consumo industrial (que e um componente da carga).
+As entradas do modelo sao apenas calendario e clima; a carga aparece so como
+alvo no treino. Isso torna impossivel contaminar a previsao com o gabarito.
 """
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ import pandas as pd
 from .clima import carregar_clima
 from .config import (ANO_TREINO, BRUTO_INMET, BRUTO_ONS, PROCESSADO, SIN,
                      SUBSISTEMAS)
-from .industrial import COLUNAS_INDUSTRIAL, nivel_industrial_diario
 
 CALENDARIO = ["mes", "dia_semana", "trimestre", "is_feriado", "is_fds",
               "is_vespera_feriado", "dia_ano_sen", "dia_ano_cos"]
@@ -25,12 +24,6 @@ CLIMA = ["temp_mean", "temp_max", "temp_min", "umid_mean", "umid_min",
          "rad_sum", "vento_mean", "precip_sum", "graus_refrig", "graus_aquec",
          "horas_acima_26", "graus_refrig_med3", "temp_mean_ontem",
          "amplitude_termica"]
-
-INDUSTRIAL = list(COLUNAS_INDUSTRIAL)
-
-# So estes tocam a carga observada. Legitimos para previsao D+1 (ao prever
-# amanha voce conhece hoje), proibidos no modo climatico.
-AUTOREGRESSIVO = ["carga_ontem", "carga_lag7", "media_7d"]
 
 ALVO = "val_cargaenergiamwmed"
 
@@ -49,7 +42,7 @@ def carregar_carga(anos: list[int]) -> pd.DataFrame:
 
 
 # Somam-se: sao grandezas extensivas (MWmed, contagem de estacoes).
-SOMAVEIS = ["val_cargaenergiamwmed", "industrial_mwmed", "n_estacoes"]
+SOMAVEIS = ["val_cargaenergiamwmed", "n_estacoes"]
 
 
 def pesos_do_sin(df: pd.DataFrame, ano_referencia: int = ANO_TREINO) -> pd.Series:
@@ -68,7 +61,7 @@ def pesos_do_sin(df: pd.DataFrame, ano_referencia: int = ANO_TREINO) -> pd.Serie
 def agregar_sin(df: pd.DataFrame, pesos: pd.Series) -> pd.DataFrame:
     """Cria as linhas do SIN a partir dos quatro subsistemas.
 
-    Carga e patamar industrial somam. O clima e media ponderada pela
+    Carga e contagem de estacoes somam. O clima e media ponderada pela
     participacao na carga -- media simples daria ao Norte (7 GW) o mesmo peso
     do Sudeste (45 GW), e o clima nacional resultante nao explicaria nada.
     """
@@ -134,18 +127,7 @@ def _clima_derivado(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def _autoregressivo(df: pd.DataFrame) -> pd.DataFrame:
-    g = df.groupby("id_subsistema")[ALVO]
-    df["carga_ontem"] = g.shift(1)
-    df["carga_lag7"] = g.shift(7)
-    # shift(1) ANTES do rolling: sem ele a media de 7 dias incluiria o proprio
-    # dia que estamos prevendo.
-    df["media_7d"] = g.transform(lambda x: x.shift(1).rolling(7).mean())
-    return df
-
-
-def construir_dataset(anos: list[int], usar_cache: bool = True,
-                      defasagem_industrial: int = 2) -> pd.DataFrame:
+def construir_dataset(anos: list[int], usar_cache: bool = True) -> pd.DataFrame:
     print("Montando dataset de modelagem")
     carga = carregar_carga(anos)
     print(f"  carga: {len(carga)} linhas, {carga['din_instante'].min().date()} "
@@ -158,13 +140,10 @@ def construir_dataset(anos: list[int], usar_cache: bool = True,
     faltando = df[["temp_mean"]].isna().sum().item()
     print(f"  clima: {len(clima)} linhas; {faltando} dias-regiao sem clima")
 
-    ind = nivel_industrial_diario(df["din_instante"], defasagem_industrial)
-    df = df.merge(ind, on=["din_instante", "id_subsistema"], how="left")
-    print(f"  industrial: defasagem de {defasagem_industrial} meses aplicada")
-
     # O SIN entra aqui, antes das features derivadas, para receber os mesmos
-    # lags e graus-dia que os subsistemas.
-    pesos = pesos_do_sin(df)
+    # graus-dia que os subsistemas. Pesos do ano mais antigo do dataset: assim
+    # nunca vem de um ano de teste posterior ao de treino.
+    pesos = pesos_do_sin(df, min(anos))
     df = pd.concat([df, agregar_sin(df, pesos)], ignore_index=True)
     print("  SIN: agregado dos 4 subsistemas; clima ponderado por "
           + ", ".join(f"{s} {p:.0%}" for s, p in pesos.items()))
@@ -172,7 +151,6 @@ def construir_dataset(anos: list[int], usar_cache: bool = True,
     df = df.sort_values(["id_subsistema", "din_instante"], ignore_index=True)
     df = _calendario(df)
     df = _clima_derivado(df)
-    df = _autoregressivo(df)
 
     PROCESSADO.mkdir(parents=True, exist_ok=True)
     destino = PROCESSADO / "dataset_modelo.parquet"
@@ -183,10 +161,7 @@ def construir_dataset(anos: list[int], usar_cache: bool = True,
 
 def features_do_modo(modo: str, df: pd.DataFrame) -> list[str]:
     """Colunas usadas em cada modo, filtradas pelo que existe no dataset."""
-    if modo == "climatico":
-        cols = CALENDARIO + CLIMA + INDUSTRIAL
-    elif modo in ("delta_d1", "recursivo"):
-        cols = CALENDARIO + CLIMA + INDUSTRIAL + AUTOREGRESSIVO
-    else:
+    if modo != "climatico":
         raise ValueError(f"modo desconhecido: {modo}")
+    cols = CALENDARIO + CLIMA
     return [c for c in cols if c in df.columns]

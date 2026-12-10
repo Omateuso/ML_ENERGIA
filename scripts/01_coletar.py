@@ -1,4 +1,4 @@
-"""Baixa os dados brutos das tres fontes (ONS, INMET, EPE)."""
+"""Baixa os dados brutos das fontes (ONS e INMET)."""
 import argparse
 import sys
 from pathlib import Path

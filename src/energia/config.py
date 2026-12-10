@@ -10,7 +10,6 @@ PROCESSADO = DADOS / "processed"
 
 BRUTO_ONS = BRUTO / "ons"
 BRUTO_INMET = BRUTO / "inmet"
-BRUTO_EPE = BRUTO / "epe"
 
 MODELOS = RAIZ / "modelos"
 SAIDA = RAIZ / "output"
@@ -71,8 +70,6 @@ TEMP_BASE_AQUECIMENTO = 18.0
 URL_ONS = ("https://ons-aws-prod-opendata.s3.amazonaws.com/dataset/"
            "carga_energia_di/CARGA_ENERGIA_{ano}.csv")
 URL_INMET = "https://portal.inmet.gov.br/uploads/dadoshistoricos/{ano}.zip"
-URL_EPE = ("https://www.epe.gov.br/sites-pt/publicacoes-dados-abertos/publicacoes/"
-           "Documents/CONSUMO%20MENSAL%20DE%20ENERGIA%20EL%c3%89TRICA%20POR%20CLASSE.xlsx")
 
 # O portal do INMET derruba a conexao sem User-Agent de navegador.
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -80,5 +77,5 @@ USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 
 
 def garantir_diretorios() -> None:
-    for d in (BRUTO_ONS, BRUTO_INMET, BRUTO_EPE, INTERIM, PROCESSADO, MODELOS, SAIDA):
+    for d in (BRUTO_ONS, BRUTO_INMET, INTERIM, PROCESSADO, MODELOS, SAIDA):
         d.mkdir(parents=True, exist_ok=True)
