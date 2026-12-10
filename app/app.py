@@ -551,7 +551,7 @@ with aba_res:
 
         st.dataframe(
             modelos.pivot(index="regiao", columns="modo", values="acuracia_%")
-                   .style.format("{:.2f}%"),
+                   .map(lambda v: "—" if pd.isna(v) else f"{v:.2f}%"),
             width="stretch")
         st.caption("Acurácia = 100 − MAPE. O modo `climatico` é o usado nesta "
                    "interface: não recebe nenhuma carga observada.")

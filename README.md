@@ -192,6 +192,8 @@ jan–nov/2026, comparado depois com a carga do ONS (334 dias):
 | Norte | −12,1% | 88,0% |
 | SIN | −4,3% | 95,5% |
 
+![Previsão vs. carga real em 2026](docs/previsao_vs_real_2026.png)
+
 O viés cresce porque são dois anos de crescimento de carga que o modelo não
 vê; retreinar com o ano mais recente o reduz sem usar carga como entrada.
 
@@ -231,6 +233,8 @@ com resumo de carga média, mínima, máxima e energia total em TWh.
 
 **Desempenho do modelo** — acurácia por região, métricas completas, teste de
 contaminação e as séries de 2025.
+
+![Desempenho do modelo](docs/app_desempenho.png)
 
 A interface usa **apenas o modo `climatico`**: nenhum campo pede carga
 observada, então não há como contaminar uma previsão feita por ela.
