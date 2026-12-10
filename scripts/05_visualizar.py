@@ -10,7 +10,6 @@ import _caminho  # noqa: F401
 from energia.config import ANO_TESTE, PROCESSADO, SAIDA
 
 CORES = {"previsao_climatico": ("#d62728", "Modelo climatico (sem carga observada)"),
-         "previsao_delta_recursivo": ("#2ca02c", "Delta recursivo"),
          "baseline_climatologia": ("#999999", "Baseline: climatologia 2024")}
 
 

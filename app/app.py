@@ -21,8 +21,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from energia.config import NOMES_REGIOES, SAIDA, SUBSISTEMAS
 from energia.entrada import (ALIASES, EXTENSOES, FormatoNaoSuportado,
                              ler_tabela, para_csv, para_xlsx, planilhas)
-from energia.previsao import (CAMPOS_CLIMA, CAMPOS_PEDIDOS, ROTULOS,
-                              DadosAusentes, comparar_com_observado,
+from energia.previsao import (CAMPOS_CLIMA, CAMPOS_DERIVADOS, CAMPOS_PEDIDOS,
+                              ROTULOS, DadosAusentes, clima_do_inmet,
+                              comparar_com_observado,
                               completar_periodo,
                               contexto_historico, curva_temperatura,
                               historico, mwmed_anual_observado,
@@ -53,13 +54,15 @@ def _prever(entradas: pd.DataFrame) -> pd.DataFrame:
 
 
 @st.cache_data(show_spinner=False)
-def _projetar(ano: int, com_clima_observado: bool) -> pd.DataFrame:
+def _projetar(ano: int, fonte: str) -> pd.DataFrame:
     clima = None
-    if com_clima_observado:
+    if fonte == "observado":
         h = historico()
         do_ano = h[h["din_instante"].dt.year == ano]
-        cols = [c for c in CAMPOS_CLIMA if c in do_ano.columns]
+        cols = [c for c in CAMPOS_CLIMA + CAMPOS_DERIVADOS if c in do_ano.columns]
         clima = do_ano[["id_subsistema", "din_instante"] + cols].copy()
+    elif fonte == "inmet":
+        clima = clima_do_inmet(ano)
     return projetar_ano(ano, clima=clima)
 
 
@@ -98,9 +101,9 @@ def _render_resultado(saida: pd.DataFrame, rotulo: str) -> None:
             cols[3].metric("Somando os 4 subsistemas", f"{_fmt(soma_4)} MWmed",
                            delta=f"{soma_4 - linha['mwmed_medio']:+,.0f}"
                                  .replace(",", "."),
-                           help="Medido em 2025, somar os subsistemas errou "
-                                "menos que o modelo dedicado do SIN "
-                                "(−1,6% contra −4,6%).")
+                           help="Medido em 2025, somar os subsistemas e o "
+                                "modelo dedicado do SIN erraram quase o mesmo "
+                                "(−2,6% contra −2,7%).")
     else:
         cols = st.columns(3)
         cols[0].metric("Carga média do período",
@@ -206,7 +209,7 @@ def _render_resultado(saida: pd.DataFrame, rotulo: str) -> None:
     diario = saida.copy()
     diario["din_instante"] = diario["din_instante"].dt.strftime("%Y-%m-%d")
     colunas = [c for c in ["regiao", "id_subsistema", "din_instante", "temp_mean",
-                           "nivel_industrial", "resposta_climatica",
+                           "nivel_base", "resposta_climatica",
                            "previsao_mwmed", "origem"] if c in diario.columns]
     resumo_saida = resumo.copy()
     for c in ("de", "ate"):
@@ -241,8 +244,8 @@ except DadosAusentes as e:
 
 
 st.title("⚡ Previsão de carga de energia do SIN")
-st.caption("Modelo climático — prevê a carga diária a partir de clima, "
-           "calendário e patamar industrial. Nenhuma carga observada é usada "
+st.caption("Modelo climático — prevê a carga diária só a partir de clima e "
+           "calendário. Nenhuma carga observada (nem a do ano anterior) é usada "
            "como entrada.")
 
 # --------------------------------------------------------------------------
@@ -277,9 +280,6 @@ with st.sidebar:
                 ROTULOS[campo], value=round(float(p[campo]), 2), step=1.0,
                 format="%.2f")
 
-    st.divider()
-    st.caption("O patamar industrial é preenchido automaticamente pela série "
-               "da EPE, defasada em 2 meses.")
 
 
 entrada = pd.DataFrame([{"id_subsistema": sigla, "din_instante": pd.Timestamp(dia),
@@ -301,8 +301,8 @@ with aba_sim:
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Carga prevista", f"{_fmt(previsto)} MWmed",
               f"{dif:+,.0f} vs. média da época".replace(",", "."))
-    c2.metric("Nível de base", f"{_fmt(resultado['nivel_industrial'])} MWmed",
-              help="Patamar estimado a partir do consumo industrial da região.")
+    c2.metric("Nível de base", f"{_fmt(resultado['nivel_base'])} MWmed",
+              help="Carga média da região no ano de treino.")
     c3.metric("Resposta climática",
               f"{resultado['resposta_climatica']:+,.0f} MWmed".replace(",", "."),
               help="Quanto o clima e o calendário somam ou tiram do patamar.")
@@ -334,7 +334,7 @@ with aba_sim:
     with dir_:
         st.subheader("Composição")
         fig, ax = plt.subplots(figsize=(5, 3.4))
-        nivel = float(resultado["nivel_industrial"])
+        nivel = float(resultado["nivel_base"])
         clima = float(resultado["resposta_climatica"])
         ax.barh(["Previsão"], [nivel], color=AZUL, label="Nível de base")
         ax.barh(["Previsão"], [clima], left=[nivel],
@@ -401,23 +401,35 @@ with aba_ano:
     fonte = a2.radio(
         "Fonte do clima",
         ["Climatologia histórica (ano normal)"]
-        + (["Clima observado do ano"] if tem_observado else []),
+        + (["Clima observado do ano"] if tem_observado else [])
+        + ["Dados meteorológicos do INMET"],
         horizontal=True,
         help="Sem clima medido para o ano, o modelo usa o clima típico de cada "
-             "dia do ano. Com clima observado, mede-se o acerto real.")
+             "dia do ano. Com clima observado, mede-se o acerto real. A opção "
+             "do INMET baixa o clima medido do ano (~90 MB na primeira vez) e "
+             "completa os dias ainda não publicados com a climatologia.")
 
-    with st.spinner("Projetando o ano..."):
-        diario_ano = _projetar(ano_alvo, fonte.startswith("Clima observado"))
+    chave = ("observado" if fonte.startswith("Clima observado")
+             else "inmet" if fonte.startswith("Dados") else "climatologia")
+    try:
+        with st.spinner("Projetando o ano..."):
+            diario_ano = _projetar(ano_alvo, chave)
+    except Exception as e:                    # rede fora ou ano sem dados no INMET
+        st.error(f"Não foi possível obter o clima do INMET de {ano_alvo}: {e}")
+        diario_ano = None
 
-    _render_resultado(diario_ano, str(ano_alvo))
+    if diario_ano is not None:
+        _render_resultado(diario_ano, str(ano_alvo))
 
     st.info(
         "**Como ler a média anual.** Ela é dominada pelo patamar de carga, não "
-        "pelo clima: em 2025, projetar com o clima observado deu praticamente o "
-        "mesmo que projetar com a climatologia (−4,6% contra −3,8% no SIN), "
+        "pelo clima: em 2025, projetar com o clima observado ou com a "
+        "climatologia de 2024 deu resultados próximos (−2,7% e −1,8% no SIN), "
         "porque as anomalias de temperatura se compensam ao longo de 365 dias. "
+        "O modelo não recebe nenhuma carga como entrada, então não enxerga o "
+        "crescimento entre o ano de treino e o projetado — daí o viés negativo. "
         "O clima é o que explica a variação **diária** — embaralhá-lo piora o "
-        "erro diário em 55–89%.")
+        "erro diário em 55–114% (exceto no Norte, que quase não responde).")
 
 # --------------------------------------------------------------------------
 # Lote
@@ -515,12 +527,12 @@ with aba_lote:
             _render_resultado(saida, rotulo)
 
             with st.expander("Previsão dia a dia"):
-                cols = ["regiao", "din_instante", "temp_mean", "nivel_industrial",
+                cols = ["regiao", "din_instante", "temp_mean", "nivel_base",
                         "resposta_climatica", "previsao_mwmed"]
                 if "origem" in saida.columns:
                     cols.append("origem")
                 st.dataframe(saida[cols].style.format({
-                    "temp_mean": "{:.1f}", "nivel_industrial": "{:,.0f}",
+                    "temp_mean": "{:.1f}", "nivel_base": "{:,.0f}",
                     "resposta_climatica": "{:+,.0f}", "previsao_mwmed": "{:,.0f}"}),
                     width="stretch", hide_index=True)
 
@@ -539,7 +551,7 @@ with aba_res:
 
         st.dataframe(
             modelos.pivot(index="regiao", columns="modo", values="acuracia_%")
-                   .style.format("{:.2f}%"),
+                   .map(lambda v: "—" if pd.isna(v) else f"{v:.2f}%"),
             width="stretch")
         st.caption("Acurácia = 100 − MAPE. O modo `climatico` é o usado nesta "
                    "interface: não recebe nenhuma carga observada.")
@@ -551,10 +563,8 @@ with aba_res:
         if cont.exists():
             st.subheader("Teste de contaminação")
             st.caption("Piora do erro ao embaralhar cada grupo de variáveis. "
-                       "`autoregressivo` em 0% no modo climático prova que "
-                       "nenhuma carga observada entra na previsão.")
+                       "Clima com piora alta = a previsão se apoia no clima.")
             c = pd.read_csv(cont)
-            c = c[c["modo"] == "climatico"]
             st.dataframe(
                 c.pivot(index="regiao", columns="grupo", values="piora_%")
                  .style.format("{:+.1f}%"),

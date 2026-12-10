@@ -1,8 +1,7 @@
-"""Download das tres fontes primarias.
+"""Download das fontes primarias.
 
 ONS   -- carga diaria por subsistema (alvo do modelo)
 INMET -- clima horario por estacao (variaveis explicativas)
-EPE   -- consumo mensal por classe, inclusive industrial (nivel de base)
 """
 from __future__ import annotations
 
@@ -11,8 +10,8 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-from .config import (BRUTO_EPE, BRUTO_INMET, BRUTO_ONS, URL_EPE, URL_INMET,
-                     URL_ONS, USER_AGENT, garantir_diretorios)
+from .config import (BRUTO_INMET, BRUTO_ONS, URL_INMET, URL_ONS, USER_AGENT,
+                     garantir_diretorios)
 
 
 def _baixar(url: str, destino: Path, forcar: bool = False) -> Path:
@@ -73,13 +72,7 @@ def baixar_inmet(anos: list[int], forcar: bool = False) -> list[Path]:
     return pastas
 
 
-def baixar_epe(forcar: bool = False) -> Path:
-    print("EPE - consumo mensal de energia eletrica por classe")
-    return _baixar(URL_EPE, BRUTO_EPE / "consumo_mensal_por_classe.xlsx", forcar)
-
-
 def coletar_tudo(anos: list[int], forcar: bool = False) -> None:
     garantir_diretorios()
     baixar_ons(anos, forcar)
     baixar_inmet(anos, forcar)
-    baixar_epe(forcar)
